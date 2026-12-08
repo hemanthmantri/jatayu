@@ -1,0 +1,350 @@
+# Jatayu on Harness CI, in the v1 pipeline syntax: what
+# `.github/workflows/check.yml` runs, plus the interface's end-to-end tests in
+# a browser.
+#
+# Four stages, none depending on another, so they run side by side:
+#
+#   interface    Prettier, ESLint, svelte-check and the 124 behaviour suites
+#                (`npm run check`), the browser extension's tests and its
+#                packaging check. `make lint`'s interface half.
+#   rust         fmt, clippy and `cargo test` over the workspace and the
+#                desktop shell, against a throwaway Postgres. `make lint` and
+#                `make test`'s Rust half.
+#   rust_speech  The local-model features (`speech`, `decisions`), which need a
+#                native library and llama.cpp. `make test-speech`. Its own
+#                stage for the reasons given in check.yml: no Postgres, and a
+#                cache of its own.
+#   e2e          `ui/e2e`, run by harness-playwright-executor, one stage per
+#                shard. The executor installs the locked packages and the
+#                browsers, so this stage needs no build step: Playwright starts
+#                the dev server itself (`webServer` in ui/playwright.config.ts).
+#
+# What is not here: `release.yml`'s installers (manual, and macOS and Windows
+# builds), `audit.yml`'s advisories, and the Docker-backed suites behind
+# `make test-imap`, `test-smtp`, `test-caldav` and `test-matrix`.
+#
+# A v1 pipeline carries no org or project: those are where it is created or
+# imported. The repository connector is asked for when the pipeline runs.
+
+pipeline:
+  name: Jatayu CI
+
+  repo:
+    connector: ${{ inputs.repoConnector }}
+    name: hemanthmantri/jatayu
+
+  # The same events check.yml runs on.
+  on:
+    - push:
+        branches: [main]
+    - pull_request:
+        branches: [main]
+
+  inputs:
+    repoConnector:
+      type: string
+      default: account.github
+      desc: The connector the repository is cloned through.
+    playwrightProject:
+      type: string
+      default: chromium
+      desc: >-
+        Which Playwright project the e2e stage runs: chromium, webkit or
+        mobile-chromium (ui/playwright.config.ts). Leave empty for all three.
+        WebKit needs its operating-system libraries, which the executor
+        installs only as root; start with chromium.
+
+  stages:
+    # ── Interface ─────────────────────────────────────────────────────────
+    - name: interface
+      runtime: cloud
+      platform:
+        os: linux
+        arch: amd64
+      # `npm ci` is the slow part; the lockfile is the key, as
+      # `actions/setup-node`'s `cache: npm` has it in check.yml.
+      cache:
+        path: ui/node_modules
+        key: jatayu-ui-{{ checksum "ui/package-lock.json" }}-{{ arch }}-{{ os }}
+      steps:
+        # Node 24 is what `ui/.nvmrc` names and what Vite 8's native Rolldown
+        # binding needs; the Cloud image's own Node is older.
+        - id: ui_check
+          name: Install, format, lint, typecheck and test
+          timeout: 15m
+          run:
+            container: node:24-bookworm
+            shell: bash
+            script: |
+              set -euo pipefail
+              npm --prefix ui ci
+              # Prettier, ESLint, `svelte-check`, the behaviour suites and
+              # the generated-types drift check.
+              npm --prefix ui run check
+        # Plain JavaScript and Node's own test runner: nothing to install.
+        # The second command builds all three browsers' packages into a
+        # temporary directory and checks that every file their manifests
+        # name is in them.
+        - id: extension
+          name: Browser extension
+          timeout: 5m
+          run:
+            container: node:24-bookworm
+            shell: bash
+            script: |
+              set -euo pipefail
+              node --test extensions/browser/test/*.test.mjs
+              node scripts/package-extension.mjs --check
+
+    # ── Rust ──────────────────────────────────────────────────────────────
+    - name: rust
+      # llama.cpp is built from source, with Vulkan: a cold build is an hour
+      # on a small machine, and `jatayu-service` alone is a 10-minute unit of
+      # work on one core. The largest size the account has is worth it.
+      runtime:
+        cloud:
+          size: xlarge
+      platform:
+        os: linux
+        arch: amd64
+      # `target/` is the bulk of the time. Keyed on Cargo.lock alone, and not
+      # on a prefix of it: check.yml found that restoring the last cache by
+      # prefix after a lockfile change builds every crate again beside the
+      # old builds, and a version bump ran the runner out of disk. A cold
+      # build after a lockfile change is the cheaper failure.
+      cache:
+        path:
+          - target
+          - ~/.cargo/registry/index
+          - ~/.cargo/registry/cache
+          - ~/.cargo/git/db
+        key: jatayu-rust-{{ checksum "Cargo.lock" }}-{{ arch }}-{{ os }}
+      env:
+        CARGO_TERM_COLOR: always
+        # Incremental state is gigabytes under target/ that a fresh checkout
+        # never reuses, and debug info is the bulk of the build output.
+        CARGO_INCREMENTAL: "0"
+        CARGO_PROFILE_TEST_DEBUG: "0"
+      steps:
+        # A throwaway Postgres, so the storage conformance suite runs against
+        # both SQL dialects. Without it the Postgres tests skip themselves,
+        # which is right on a laptop and wrong here.
+        - id: postgres
+          name: Postgres
+          background:
+            container:
+              image: postgres:16
+              ports:
+                - 5432:5432
+            env:
+              POSTGRES_PASSWORD: test
+              POSTGRES_DB: jatayu_test
+        - id: setup
+          name: Build dependencies and toolchain
+          timeout: 15m
+          run:
+            shell: bash
+            script: |
+              set -euo pipefail
+              # The shell links the platform webview, PipeWire for the
+              # loopback track, libclang for bindgen, and Vulkan's headers
+              # and `glslc` for llama.cpp. See check.yml.
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends \
+                libwebkit2gtk-4.1-dev \
+                libjavascriptcoregtk-4.1-dev \
+                libsoup-3.0-dev \
+                libgtk-3-dev \
+                librsvg2-dev \
+                libayatana-appindicator3-dev \
+                libpipewire-0.3-dev \
+                libasound2-dev \
+                libspa-0.2-dev \
+                libclang-dev \
+                libvulkan-dev glslc spirv-headers postgresql-client
+              # `rust-toolchain.toml` pins the version; rustup installs what
+              # it names the first time cargo runs.
+              command -v rustup >/dev/null || \
+                curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              . "$HOME/.cargo/env"
+              rustup toolchain install stable --profile minimal --no-self-update \
+                --component rustfmt,clippy
+              rustup default stable
+              rustc --version
+              # Never read again, and saved again with the cache.
+              rm -rf target/debug/incremental
+        - id: fmt
+          name: Formatting
+          timeout: 5m
+          run:
+            shell: bash
+            script: |
+              . "$HOME/.cargo/env"
+              cargo fmt --all -- --check
+        # `--locked` on everything that builds: a push whose Cargo.lock does
+        # not match its manifests fails here instead of shipping versions
+        # nobody reviewed.
+        - id: clippy
+          name: Clippy
+          timeout: 90m
+          run:
+            shell: bash
+            script: |
+              set -euo pipefail
+              . "$HOME/.cargo/env"
+              cargo clippy --locked --all-targets -- -D warnings
+              cargo clippy --locked -p jatayu-app --all-targets -- -D warnings
+        - id: test
+          name: Tests
+          timeout: 90m
+          run:
+            shell: bash
+            env:
+              JATAYU_TEST_DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/jatayu_test
+            script: |
+              set -euo pipefail
+              . "$HOME/.cargo/env"
+              # The Postgres tests skip themselves, loudly, when the server
+              # is not up; wait for it so they do not.
+              for i in $(seq 1 60); do
+                pg_isready -h 127.0.0.1 -q && break
+                sleep 1
+              done
+              pg_isready -h 127.0.0.1
+              cargo test --locked
+              cargo test --locked -p jatayu-app
+
+    # ── Rust, local models ────────────────────────────────────────────────
+    - name: rust_speech
+      runtime:
+        cloud:
+          size: large
+      platform:
+        os: linux
+        arch: amd64
+      cache:
+        path:
+          - target
+          - ~/.cargo/registry/index
+          - ~/.cargo/registry/cache
+          - ~/.cargo/git/db
+          # `sherpa-onnx`'s prebuilt native library, a ~20 MB archive. A
+          # separate key would spare a re-download on a dependency bump
+          # unrelated to it (check.yml has one); a stage takes one key, so
+          # it travels with the rest here.
+          - ~/.cache/sherpa-onnx-archives
+        key: jatayu-speech-{{ checksum "Cargo.lock" }}-{{ arch }}-{{ os }}
+      env:
+        CARGO_TERM_COLOR: always
+        CARGO_INCREMENTAL: "0"
+        CARGO_PROFILE_TEST_DEBUG: "0"
+      steps:
+        - id: setup
+          name: Build dependencies and toolchain
+          timeout: 15m
+          run:
+            shell: bash
+            script: |
+              set -euo pipefail
+              # No webview here, but `jatayu-vault` stores keys through
+              # `keyring`, whose Secret Service backend links libdbus;
+              # llama.cpp is built with Vulkan.
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends \
+                libdbus-1-dev pkg-config libvulkan-dev glslc spirv-headers
+              command -v rustup >/dev/null || \
+                curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              . "$HOME/.cargo/env"
+              rustup toolchain install stable --profile minimal --no-self-update \
+                --component rustfmt,clippy
+              rustup default stable
+              rustc --version
+              rm -rf target/debug/incremental
+        # The version is read from the committed `Cargo.lock` rather than
+        # pinned a second time here, so a bump in `Cargo.toml` cannot leave
+        # this step caching a stale archive. The script checks the archive
+        # against the SHA-256 it pins, on a cache hit too.
+        - id: sherpa
+          name: sherpa-onnx native library
+          timeout: 10m
+          run:
+            shell: bash
+            script: |
+              set -euo pipefail
+              version=$(awk '/^name = "sherpa-onnx"$/{getline; print; exit}' Cargo.lock | sed -E 's/version = "(.*)"/\1/')
+              if [ -z "$version" ]; then
+                echo "could not find sherpa-onnx in Cargo.lock" >&2
+                exit 1
+              fi
+              mkdir -p "$HOME/.cache/sherpa-onnx-archives"
+              scripts/sherpa-archives.sh "$HOME/.cache/sherpa-onnx-archives" \
+                "sherpa-onnx-v${version}-linux-x64-static-lib.tar.bz2"
+        - id: check
+          name: Formatting, clippy and tests
+          timeout: 40m
+          run:
+            shell: bash
+            script: |
+              set -euo pipefail
+              . "$HOME/.cargo/env"
+              export SHERPA_ONNX_ARCHIVE_DIR="$HOME/.cache/sherpa-onnx-archives"
+              cargo fmt --all -- --check
+              cargo clippy --locked -p jatayu-service --all-targets \
+                --features speech,decisions -- -D warnings
+              cargo test --locked -p jatayu-service --features speech,decisions
+
+    # ── End to end ────────────────────────────────────────────────────────
+    # One stage per shard. The matrix is the shard's zero-based index, handed
+    # to the executor below as HARNESS_NODE_INDEX beside HARNESS_NODE_TOTAL;
+    # it runs shard index+1 of total. To split three ways, list [0, 1, 2]
+    # and set HARNESS_NODE_TOTAL to "3". A single entry, [0], runs the whole
+    # suite on one machine.
+    - name: e2e
+      strategy:
+        matrix:
+          shard: [0, 1]
+      runtime: cloud
+      platform:
+        os: linux
+        arch: amd64
+      # Both halves of the executor's start-up cost: the locked packages and
+      # the browsers. The key is the lockfile, the OS and the architecture,
+      # so native packages and browser builds never cross to a runner they
+      # were not built for. Playwright's browsers are kept where the
+      # executor puts them when `/harness` exists.
+      cache:
+        path:
+          - ui/node_modules
+          - /harness/.cache/ms-playwright
+        key: jatayu-e2e-{{ checksum "ui/package-lock.json" }}-{{ arch }}-{{ os }}
+      steps:
+        # No build step before it, on purpose: these specs run against `vite`
+        # in development, because the mock backend they talk to is compiled
+        # out of a production build (see ui/playwright.config.ts).
+        # Playwright starts that server.
+        - id: playwright
+          name: Playwright
+          timeout: 30m
+          run:
+            # 1.0.2: the published image with the fixed JUnit path
+            # (harness-junit-artifacts/<report_key>/junit.xml), on Node 24
+            # like ui/.nvmrc. The browsers are not in the image; the plugin
+            # installs them for the chosen project.
+            container:
+              image: harness/harness-playwright-executor:1.0.2
+            with:
+              PROJECT_ROOT: ui
+              CONFIG_FILE: playwright.config.ts
+              BROWSER: ${{ inputs.playwrightProject }}
+              WORKERS: "2"
+              REPORT_KEY: jatayu_e2e_${{ matrix.shard }}
+            env:
+              # `ui/playwright.config.ts` reads it: no `forbidOnly` escape,
+              # one retry, and a dev server of its own.
+              CI: "true"
+              HARNESS_NODE_INDEX: ${{ matrix.shard }}
+              HARNESS_NODE_TOTAL: "2"
+            report:
+              type: junit
+              paths:
+                - harness-junit-artifacts/jatayu_e2e_${{ matrix.shard }}/junit.xml

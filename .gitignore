@@ -1,6 +1,14 @@
 /target
 **/node_modules
 /ui/dist
+# What `npm run test:e2e` writes: traces and screenshots of a failure, the
+# HTML report, and -- under Harness CI -- the wrapper configs the
+# harness-playwright-executor generates beside `playwright.config.ts` and the
+# JUnit report it writes at the workspace root for the pipeline to read.
+/ui/test-results
+/ui/playwright-report
+/ui/playwright.harness.*
+/harness-junit-artifacts
 # Vite's dependency-optimiser cache. Written at the repo root because the test
 # scripts start a server whose root is `ui/`, and committed once by accident.
 /.vite
