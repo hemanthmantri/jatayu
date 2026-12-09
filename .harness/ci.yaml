@@ -7,8 +7,8 @@
 #   interface    Prettier, ESLint, svelte-check and the 124 behaviour suites
 #                (`npm run check`), the browser extension's tests and its
 #                packaging check. `make lint`'s interface half.
-#   rust         fmt, clippy and `cargo test` over the workspace and the
-#                desktop shell, against a throwaway Postgres. `make lint` and
+#   rust         fmt, clippy and the tests over the workspace and the desktop
+#                shell, against a throwaway Postgres. `make lint` and
 #                `make test`'s Rust half.
 #   rust_speech  The local-model features (`speech`, `decisions`), which need a
 #                native library and llama.cpp. `make test-speech`. Its own
@@ -18,6 +18,16 @@
 #                shard. The executor installs the locked packages and the
 #                browsers, so this stage needs no build step: Playwright starts
 #                the dev server itself (`webServer` in ui/playwright.config.ts).
+#
+# Every test step hands Harness a JUnit report, for its Tests page:
+#
+#   Rust          cargo-nextest, `.config/nextest.toml`: target/nextest/<profile>/
+#                 junit.xml, a profile for each run so they do not overwrite one
+#                 another. Doctests are not in it -- nextest does not run them --
+#                 so `cargo test --doc` runs beside it and reports in the log.
+#   Interface     ui/scripts/harness.mjs, given JUNIT_OUTPUT: a case per test file.
+#   Extension     Node's own `--test-reporter=junit`: a case per test.
+#   Playwright    the executor's, at harness-junit-artifacts/<report_key>/.
 #
 # What is not here: `release.yml`'s installers (manual, and macOS and Windows
 # builds), `audit.yml`'s advisories, and the Docker-backed suites behind
@@ -75,12 +85,20 @@ pipeline:
           run:
             container: node:24-bookworm
             shell: bash
+            env:
+              # Where the behaviour suites' runner also writes a JUnit report
+              # (ui/scripts/harness.mjs), relative to ui/.
+              JUNIT_OUTPUT: junit/ui.xml
             script: |
               set -euo pipefail
               npm --prefix ui ci
               # Prettier, ESLint, `svelte-check`, the behaviour suites and
               # the generated-types drift check.
               npm --prefix ui run check
+            report:
+              type: junit
+              paths:
+                - ui/junit/ui.xml
         # Plain JavaScript and Node's own test runner: nothing to install.
         # The second command builds all three browsers' packages into a
         # temporary directory and checks that every file their manifests
@@ -93,8 +111,18 @@ pipeline:
             shell: bash
             script: |
               set -euo pipefail
-              node --test extensions/browser/test/*.test.mjs
+              # Two reporters: the spec one to the log, JUnit to a file. Node
+              # does not make the file's folder.
+              mkdir -p junit
+              node --test \
+                --test-reporter=spec --test-reporter-destination=stdout \
+                --test-reporter=junit --test-reporter-destination=junit/extension.xml \
+                extensions/browser/test/*.test.mjs
               node scripts/package-extension.mjs --check
+            report:
+              type: junit
+              paths:
+                - junit/extension.xml
 
     # ── Rust ──────────────────────────────────────────────────────────────
     - name: rust
@@ -171,6 +199,11 @@ pipeline:
                 --component rustfmt,clippy
               rustup default stable
               rustc --version
+              # cargo-nextest writes the JUnit report (`.config/nextest.toml`).
+              # The pinned release, checked against its SHA-256; compiling it
+              # would add minutes to every run.
+              scripts/install-nextest.sh
+              cargo nextest --version
               # Never read again, and saved again with the cache.
               rm -rf target/debug/incremental
         - id: fmt
@@ -202,7 +235,7 @@ pipeline:
             env:
               JATAYU_TEST_DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/jatayu_test
             script: |
-              set -euo pipefail
+              set -uo pipefail
               . "$HOME/.cargo/env"
               # The Postgres tests skip themselves, loudly, when the server
               # is not up; wait for it so they do not.
@@ -210,9 +243,25 @@ pipeline:
                 pg_isready -h 127.0.0.1 -q && break
                 sleep 1
               done
-              pg_isready -h 127.0.0.1
-              cargo test --locked
-              cargo test --locked -p jatayu-app
+              pg_isready -h 127.0.0.1 || exit 1
+              # `target/` comes back from the cache with the last run's
+              # reports in it; one this run does not write must not be read.
+              rm -rf target/nextest
+              # Not `set -e`: every run below goes ahead whatever the one
+              # before did, so each leaves its report, and the step fails if
+              # any of them did.
+              status=0
+              cargo nextest run --locked --profile ci || status=$?
+              cargo nextest run --locked --profile ci-app -p jatayu-app || status=$?
+              # nextest runs no doctests: these are `cargo test`'s remainder.
+              cargo test --locked --doc || status=$?
+              cargo test --locked --doc -p jatayu-app || status=$?
+              exit $status
+            report:
+              type: junit
+              paths:
+                - target/nextest/ci/junit.xml
+                - target/nextest/ci-app/junit.xml
 
     # ── Rust, local models ────────────────────────────────────────────────
     - name: rust_speech
@@ -259,6 +308,8 @@ pipeline:
                 --component rustfmt,clippy
               rustup default stable
               rustc --version
+              scripts/install-nextest.sh
+              cargo nextest --version
               rm -rf target/debug/incremental
         # The version is read from the committed `Cargo.lock` rather than
         # pinned a second time here, so a bump in `Cargo.toml` cannot leave
@@ -291,7 +342,18 @@ pipeline:
               cargo fmt --all -- --check
               cargo clippy --locked -p jatayu-service --all-targets \
                 --features speech,decisions -- -D warnings
-              cargo test --locked -p jatayu-service --features speech,decisions
+              # As in the `rust` stage: a stale report must not be read, and
+              # the doctests nextest does not run go through `cargo test`.
+              rm -rf target/nextest
+              status=0
+              cargo nextest run --locked --profile ci-speech -p jatayu-service \
+                --features speech,decisions || status=$?
+              cargo test --locked --doc -p jatayu-service --features speech,decisions || status=$?
+              exit $status
+            report:
+              type: junit
+              paths:
+                - target/nextest/ci-speech/junit.xml
 
     # ── End to end ────────────────────────────────────────────────────────
     # One stage per shard. The matrix is the shard's zero-based index, handed

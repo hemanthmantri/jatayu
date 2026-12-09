@@ -9,6 +9,11 @@
 /ui/playwright-report
 /ui/playwright.harness.*
 /harness-junit-artifacts
+# JUnit reports the other test steps write for Harness CI (`.harness/ci.yaml`):
+# the behaviour suites' (`JUNIT_OUTPUT`) and the extension's. Rust's are under
+# `target/`, which is already out.
+/junit
+/ui/junit
 # Vite's dependency-optimiser cache. Written at the repo root because the test
 # scripts start a server whose root is `ui/`, and committed once by accident.
 /.vite
