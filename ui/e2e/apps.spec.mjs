@@ -148,17 +148,48 @@ test.describe('money', () => {
     await expect(needsYou.getByRole('button', { name: 'Sign in again' })).toBeVisible()
   })
 
-  test('transactions can be limited to one account', async ({ page, isMobile }) => {
+  test('transactions can be limited to one account, and the accounts add up to all', async ({
+    page,
+    isMobile,
+  }) => {
     await open(page, isMobile, 'money')
     await nav(page, 'Money').getByRole('button', { name: 'Transactions', exact: true }).click()
     const total = page.getByText(/^\d+ transactions? ·/)
+    // An account with none this month has no count to show.
+    const count = async () =>
+      (await total.count()) === 0 ? 0 : Number((await total.textContent()).match(/^(\d+)/)[1])
     await expect(total).toBeVisible()
-    const before = Number((await total.textContent()).match(/^(\d+)/)[1])
+    const all = await count()
 
-    await page.getByRole('combobox', { name: 'Account' }).selectOption({ label: 'Cash wallet' })
-    await expect(total).not.toContainText(`${before} transactions`)
-    const after = Number((await total.textContent()).match(/^(\d+)/)[1])
-    expect(after).toBeLessThan(before)
+    // How many there are in each depends on the day of the month, but every
+    // transaction is in exactly one account.
+    const account = page.getByRole('combobox', { name: 'Account' })
+    const names = (await account.getByRole('option').allTextContents()).filter(
+      (name) => name !== 'All accounts',
+    )
+    expect(names.length).toBeGreaterThan(1)
+    let sum = 0
+    for (const label of names) {
+      await account.selectOption({ label })
+      await expect(account.locator('option:checked')).toHaveText(label)
+      // The list narrows a moment after the pick: take the number once it
+      // has stopped changing.
+      let last = -1
+      let steady = 0
+      await expect
+        .poll(
+          async () => {
+            const n = await count()
+            steady = n === last ? steady + 1 : 0
+            last = n
+            return steady
+          },
+          { intervals: [150] },
+        )
+        .toBeGreaterThanOrEqual(3)
+      sum += last
+    }
+    expect(sum).toBe(all)
   })
 })
 
@@ -255,11 +286,14 @@ test.describe('health', () => {
     expect(errors).toEqual([])
   })
 
-  test("today's medications show when each was taken", async ({ page, isMobile }) => {
+  test("today's medications are listed with their times", async ({ page, isMobile }) => {
     await open(page, isMobile, 'health')
     const meds = page.getByRole('region', { name: 'Medications' })
-    await expect(meds.getByText('Levothyroxine')).toBeVisible()
-    await expect(meds.getByText(/Taken at/).first()).toBeVisible()
+    // Which have been taken depends on the hour, so only that each is there.
+    await expect(meds.getByRole('listitem').filter({ hasText: 'Levothyroxine' })).toContainText(
+      /\d{1,2}:\d\d [AP]M/,
+    )
+    await expect(meds.getByText('Metformin').first()).toBeVisible()
   })
 })
 

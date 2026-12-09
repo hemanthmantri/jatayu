@@ -5,11 +5,20 @@ import { desktopOnly, expect, open, test } from './support.mjs'
 
 desktopOnly()
 
+/** Open Overview and let it finish: its panels fill in one after another, and
+ *  a menu opened while one does is detached under the click. The brief is the
+ *  last to arrive. */
+async function openAndSettle(page, isMobile) {
+  await open(page, isMobile, 'overview')
+  await expect(page.getByText("Today's brief")).toBeVisible()
+  await page.waitForLoadState('networkidle').catch(() => {})
+}
+
 const attention = (page) => page.getByRole('region', { name: 'Needs attention' })
 const proposals = (page) => attention(page).getByRole('button', { name: /^Open proposal:/ })
 
 test('the home page lists what needs an answer, by kind', async ({ page, isMobile, errors }) => {
-  await open(page, isMobile, 'overview')
+  await openAndSettle(page, isMobile)
   await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible()
   await expect(attention(page)).toBeVisible()
   for (const kind of ['Tasks', 'Time on the calendar', 'Memories']) {
@@ -20,7 +29,7 @@ test('the home page lists what needs an answer, by kind', async ({ page, isMobil
 })
 
 test('declining a proposal removes it', async ({ page, isMobile, errors }) => {
-  await open(page, isMobile, 'overview')
+  await openAndSettle(page, isMobile)
   await expect(proposals(page).first()).toBeVisible()
   const before = await proposals(page).count()
   const first = await proposals(page).first().textContent()
@@ -39,7 +48,7 @@ test('accepting a proposal to make a task adds that task to Todo', async ({
   isMobile,
   errors,
 }) => {
-  await open(page, isMobile, 'overview')
+  await openAndSettle(page, isMobile)
   const bookTheDentist = attention(page).getByRole('button', {
     name: 'Open proposal: Create task: Book the dentist',
   })
@@ -63,7 +72,7 @@ test('the Brief tab shows the morning brief, and Home comes back', async ({
   isMobile,
   errors,
 }) => {
-  await open(page, isMobile, 'overview')
+  await openAndSettle(page, isMobile)
   const tabs = page.getByRole('tablist', { name: 'Overview pages' })
   await tabs.getByRole('tab', { name: 'Brief' }).click()
   await expect(tabs.getByRole('tab', { name: 'Brief' })).toHaveAttribute('aria-selected', 'true')

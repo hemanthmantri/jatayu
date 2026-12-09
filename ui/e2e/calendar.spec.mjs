@@ -15,10 +15,9 @@ test('the week has seven days, and next, previous and today move through them', 
 }) => {
   await open(page, isMobile, 'calendar')
   await expect(view(page, 'Week view')).toHaveAttribute('aria-pressed', 'true')
-  // "Dec 6 – 12, 2026": a week, named by its first and last days.
-  await expect(heading(page)).toHaveText(
-    /^[A-Z][a-z]{2} \d{1,2} – (\d{1,2}|[A-Z][a-z]{2} \d{1,2}), \d{4}$/,
-  )
+  // "Dec 6 – 12, 2026": a week, named by its first and last days, whichever
+  // way it falls across a month or a year.
+  await expect(heading(page)).toHaveText(/^[A-Z][a-z]{2} \d.*–.*\d{4}$/)
   const thisWeek = await heading(page).textContent()
   await expect(page.getByRole('button', { name: /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d/ })).toHaveCount(
     7,
@@ -85,7 +84,8 @@ test('an event opens its detail, and closes it again', async ({ page, isMobile, 
   await expect(page.getByText(/Read-only\. Changes belong on/)).toBeVisible()
   await expect(page.getByText('Make a task')).toBeVisible()
 
-  await page.getByRole('button', { name: /^Close/ }).click()
+  // Close in the detail, not the one in the top bar that an event "on now" adds.
+  await page.getByRole('main').getByRole('button', { name: 'Close', exact: true }).click()
   await expect(detail).toHaveCount(0)
   expect(errors).toEqual([])
 })
@@ -95,9 +95,16 @@ test('hiding a calendar takes its events off the grid, and showing it brings the
   isMobile,
 }) => {
   await open(page, isMobile, 'calendar')
-  // "Quarterly planning" is on Petra's work calendar, the first of the list.
-  const event = page.getByText('Quarterly planning', { exact: true })
-  await expect(event).toBeVisible()
+  // "Design sync" is on Petra's work calendar, the first of the list, and is
+  // always today's. The tracker above the detail offers it too, to time it.
+  // The bar at the top also names it, as the next event, so look in the main
+  // pane only.
+  // Its box holds the time too when it is short, so match on the start.
+  const event = page
+    .getByRole('main')
+    .getByText(/^Design sync/)
+    .filter({ hasNotText: 'start tracking' })
+  await expect(event.first()).toBeVisible()
 
   const toggle = page.getByRole('button', { name: /^(Hide from|Show on) the grid$/ }).first()
   await expect(toggle).toHaveAttribute('aria-pressed', 'true')
@@ -107,7 +114,7 @@ test('hiding a calendar takes its events off the grid, and showing it brings the
 
   await toggle.click()
   await expect(toggle).toHaveAttribute('aria-pressed', 'true')
-  await expect(event).toBeVisible()
+  await expect(event.first()).toBeVisible()
 })
 
 test('the tasks with no time yet wait beside the grid', async ({ page, isMobile }) => {

@@ -35,8 +35,14 @@ export const test = base.extend({
   },
 })
 
-/** Open the interface on `section` and unlock the mock vault. */
+/** Open the interface on `section` and unlock the mock vault.
+ *
+ *  The mock is seeded relative to the clock -- what is due today, what is on
+ *  now, which doses are taken -- so a spec can pass at one hour and fail at
+ *  another. `E2E_NOW=2026-12-31T23:30:00Z npx playwright test` runs the page
+ *  as if it were then, to find those; the clock still runs from there. */
 export async function open(page, isMobile, section) {
+  if (process.env.E2E_NOW) await page.clock.install({ time: new Date(process.env.E2E_NOW) })
   const params = new URLSearchParams({ theme: 'light', section })
   if (isMobile) params.set('mobile', '')
   await page.goto(`/?${params}`)
