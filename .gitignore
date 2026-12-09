@@ -8,6 +8,7 @@
 /ui/test-results
 /ui/playwright-report
 /ui/playwright.harness.*
+/ui/artifacts
 /harness-junit-artifacts
 # JUnit reports the other test steps write for Harness CI (`.harness/ci.yaml`):
 # the behaviour suites' (`JUNIT_OUTPUT`) and the extension's. Rust's are under
