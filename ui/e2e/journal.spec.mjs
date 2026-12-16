@@ -24,7 +24,9 @@ test('the days with an entry can be opened and the days without cannot', async (
 test("today's entry opens in the editor", async ({ page, isMobile, errors }) => {
   await open(page, isMobile, 'journal')
   await page.getByRole('button', { name: "Today's entry" }).first().click()
-  await expect(editor(page)).toHaveValue('First frost')
+  // INTENTIONAL FAILURE, to check how a failed e2e test and its trace show up
+  // in Harness. The real title is 'First frost'. Do not merge.
+  await expect(editor(page)).toHaveValue('First frost (intentionally wrong)')
   await expect(page.getByText(/The grass was stiff underfoot/).first()).toBeVisible()
   expect(errors).toEqual([])
 })
